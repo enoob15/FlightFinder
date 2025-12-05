@@ -1,0 +1,20 @@
+{
+  "name": "flightfinder",
+  "version": "1.0.0",
+  "description": "Multi-provider flight search aggregator to find the cheapest fares",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "keywords": ["flights", "travel", "search", "cheap"],
+  "author": "Boone",
+  "license": "MIT",
+  "dependencies": {
+    "express": "^4.18.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.3.1",
+    "amadeus": "^9.0.0",
+    "axios": "^1.6.2"
+  }
+}
