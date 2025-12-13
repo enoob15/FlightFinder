@@ -71,6 +71,25 @@ function getDateRange(dateStr, range) {
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// Airport caching layer
+const airportCache = new Map();
+const CACHE_DURATION = 24 * 60 * 60 * 1000; // 24 hours
+
+function getCachedAirports(query) {
+    const cached = airportCache.get(query.toLowerCase());
+    if (cached && Date.now() - cached.timestamp < CACHE_DURATION) {
+        return cached.data;
+    }
+    return null;
+}
+
+function setCachedAirports(query, data) {
+    airportCache.set(query.toLowerCase(), {
+        data,
+        timestamp: Date.now()
+    });
+}
+
 // Middleware
 app.use(cors());
 app.use(express.json());
@@ -87,13 +106,36 @@ if (process.env.AMADEUS_CLIENT_ID && process.env.AMADEUS_CLIENT_SECRET) {
 
 // Add Travelpayouts if configured
 if (process.env.TRAVELPAYOUTS_TOKEN) {
-    providers.push(new TravelpayoutsProvider());
-    console.log('✓ Travelpayouts provider enabled');
+    try {
+        providers.push(new TravelpayoutsProvider());
+        console.log('✓ Travelpayouts provider enabled');
+    } catch (error) {
+        console.error('✗ Travelpayouts provider failed:', error.message);
+    }
 }
 
+// Validate at least one provider is configured
 if (providers.length === 0) {
-    console.log('⚠ No API keys configured - add credentials to .env file');
+    console.error('\n❌ FATAL: No flight providers configured!\n');
+    console.error('Add API credentials to .env file:');
+    console.error('  - AMADEUS_CLIENT_ID and AMADEUS_CLIENT_SECRET');
+    console.error('  - TRAVELPAYOUTS_TOKEN\n');
+    process.exit(1);
 }
+
+// Validate Travelpayouts marker for revenue tracking
+const tpProvider = providers.find(p => p.name === 'Travelpayouts');
+if (tpProvider) {
+    if (!process.env.TRAVELPAYOUTS_MARKER) {
+        console.error('⚠️ WARNING: TRAVELPAYOUTS_MARKER not set!');
+        console.error('Booking links will not include affiliate tracking.');
+        console.error('Set TRAVELPAYOUTS_MARKER=688421 in .env file.\n');
+    } else {
+        console.log(`✓ Affiliate tracking enabled: marker ${process.env.TRAVELPAYOUTS_MARKER}`);
+    }
+}
+
+console.log(`✅ ${providers.length} provider(s) validated and ready\n`);
 
 // Airport search endpoint
 app.get('/api/airports', async (req, res) => {
@@ -103,20 +145,54 @@ app.get('/api/airports', async (req, res) => {
             return res.json([]);
         }
 
-        // Try Amadeus first for real airport data
+        // Check cache first
+        const cached = getCachedAirports(query);
+        if (cached) {
+            console.log(`✓ Cache hit for "${query}"`);
+            return res.json(cached);
+        }
+
+        // Try Travelpayouts first (unlimited free tier)
+        const travelpayoutsProvider = providers.find(p => p.name === 'Travelpayouts');
+        if (travelpayoutsProvider) {
+            try {
+                const airports = await travelpayoutsProvider.searchAirports(query);
+                if (airports && airports.length > 0) {
+                    setCachedAirports(query, airports);
+                    return res.json(airports);
+                }
+            } catch (tpError) {
+                console.log('Travelpayouts airport search failed, trying Amadeus');
+            }
+        }
+
+        // Fallback to Amadeus
         const amadeusProvider = providers.find(p => p.name === 'Amadeus');
         if (amadeusProvider) {
             const airports = await amadeusProvider.searchAirports(query);
+            setCachedAirports(query, airports);
             return res.json(airports);
         }
 
-        // Fallback to mock airports
-        const mockProvider = providers.find(p => p.name === 'MockProvider');
-        const airports = await mockProvider.searchAirports(query);
-        res.json(airports);
+        res.json([]);
     } catch (error) {
-        console.error('Airport search error:', error);
-        res.status(500).json({ error: 'Failed to search airports' });
+        console.error('Airport search error:', {
+            error: error.message,
+            query: req.query.query,
+            timestamp: new Date().toISOString()
+        });
+
+        if (error.message.includes('rate limit')) {
+            return res.status(429).json({
+                error: 'Rate limit exceeded',
+                message: 'Too many requests. Please try again in a few minutes.'
+            });
+        }
+
+        res.status(500).json({
+            error: 'Failed to search airports',
+            message: 'An unexpected error occurred. Please try again.'
+        });
     }
 });
 
@@ -269,10 +345,36 @@ app.post('/api/flights/search', async (req, res) => {
         });
 
     } catch (error) {
-        console.error('Flight search error:', error);
-        res.status(500).json({
-            error: 'Failed to search flights',
-            message: error.message
+        console.error('Flight search error:', {
+            error: error.message,
+            params: req.body,
+            timestamp: new Date().toISOString()
+        });
+
+        // Categorize errors
+        let statusCode = 500;
+        let errorType = 'server_error';
+        let userMessage = 'An unexpected error occurred. Please try again.';
+
+        if (error.message.includes('rate limit')) {
+            statusCode = 429;
+            errorType = 'rate_limit';
+            userMessage = 'Our flight search providers are temporarily busy. Please try again in a few minutes.';
+        } else if (error.message.includes('timeout') || error.message.includes('ECONNREFUSED')) {
+            statusCode = 503;
+            errorType = 'service_unavailable';
+            userMessage = 'Our flight providers are experiencing delays. Please try again in a moment.';
+        } else if (error.message.includes('No flights')) {
+            statusCode = 200; // Not an error, just no results
+            errorType = 'no_availability';
+            userMessage = 'No flights found for your search. Try different dates or nearby airports.';
+        }
+
+        res.status(statusCode).json({
+            success: false,
+            error: errorType,
+            message: userMessage,
+            details: process.env.NODE_ENV === 'development' ? error.message : undefined
         });
     }
 });
@@ -294,7 +396,13 @@ app.get('*', (req, res) => {
     res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-app.listen(PORT, () => {
-    console.log(`\n🛫 FlightFinder server running on http://localhost:${PORT}`);
-    console.log(`   ${providers.length} provider(s) active\n`);
-});
+// Only listen if not in Vercel serverless environment
+if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
+    app.listen(PORT, () => {
+        console.log(`\n🛫 FlightFinder server running on http://localhost:${PORT}`);
+        console.log(`   ${providers.length} provider(s) active\n`);
+    });
+}
+
+// Export for Vercel serverless
+module.exports = app;
