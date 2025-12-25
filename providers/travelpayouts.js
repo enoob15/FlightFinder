@@ -6,8 +6,16 @@ class TravelpayoutsProvider {
         this.name = 'Travelpayouts';
         this.token = process.env.TRAVELPAYOUTS_TOKEN;
         this.marker = process.env.TRAVELPAYOUTS_MARKER;
+
+        if (!this.marker) {
+            console.error('⚠️ CRITICAL: TRAVELPAYOUTS_MARKER not set!');
+            console.error('No commission will be earned from bookings.');
+            throw new Error('Travelpayouts marker is required');
+        }
+
         this.baseUrl = 'https://api.travelpayouts.com';
         this.searchResults = new Map(); // Store search results for booking links
+        console.log(`✓ Travelpayouts affiliate marker configured: ${this.marker}`);
     }
 
     async searchAirports(query) {

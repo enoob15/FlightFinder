@@ -322,7 +322,10 @@
         let selectedOrigin = null;
         let selectedDestination = null;
         let currentResults = [];
+        let currentProviders = {};
+        let currentSearchParams = {};
         let sortBy = 'price';
+        let isSearching = false;
 
         const originInput = document.getElementById('origin');
         const destinationInput = document.getElementById('destination');
@@ -335,6 +338,21 @@
         const resultsSection = document.getElementById('results-section');
         const flexibleDatesCb = document.getElementById('flexible-dates-cb');
         const nearbyAirportsCb = document.getElementById('nearby-airports-cb');
+        const sortBySelect = document.getElementById('sort-by-select');
+
+        // Handle sort dropdown changes
+        sortBySelect.addEventListener('change', () => {
+            sortBy = sortBySelect.value;
+            if (currentResults.length > 0) {
+                const sorted = getSortedFlights();
+                renderResults({
+                    flights: sorted,
+                    providers: currentProviders,
+                    totalResults: sorted.length,
+                    searchParams: currentSearchParams
+                });
+            }
+        });
 
         flexibleDatesCb.addEventListener('change', () => {
             if (flexibleDatesCb.checked) {
@@ -354,6 +372,22 @@
         departureDate.value = nextWeek.toISOString().split('T')[0];
         returnDate.min = nextWeek.toISOString().split('T')[0];
         returnDate.value = twoWeeks.toISOString().split('T')[0];
+
+        // Update return date minimum when departure changes
+        departureDate.addEventListener('change', () => {
+            const minReturn = departureDate.value;
+            returnDate.min = minReturn;
+
+            // If current return is before new departure, update it
+            if (returnDate.value && returnDate.value < minReturn) {
+                const depDate = new Date(minReturn);
+                depDate.setDate(depDate.getDate() + 7); // Default to 1 week later
+                returnDate.value = depDate.toISOString().split('T')[0];
+            }
+        });
+
+        // Initial setup: set return min to departure value
+        returnDate.min = departureDate.value;
 
         document.querySelectorAll('.trip-type-btn').forEach(btn => {
             btn.addEventListener('click', () => {
@@ -386,7 +420,15 @@
         }
 
         function showDropdown(dropdown, airports, onSelect) {
-            if (airports.length === 0) { dropdown.classList.remove('active'); return; }
+            if (airports.length === 0) {
+                dropdown.innerHTML = `
+                    <div style="padding: 16px; text-align: center; color: var(--text-muted); font-size: 14px;">
+                        No airports found. Try a different search.
+                    </div>
+                `;
+                dropdown.classList.add('active');
+                return;
+            }
             dropdown.innerHTML = airports.map(airport => `
                 <div class="autocomplete-item" data-code="${airport.code}">
                     <span class="airport-code">${airport.code}</span>
@@ -442,12 +484,23 @@
         searchBtn.addEventListener('click', searchFlights);
 
         async function searchFlights() {
+            if (isSearching) {
+                console.log('Search already in progress');
+                return;
+            }
+
             let originCode = selectedOrigin ? selectedOrigin.code : originInput.value.match(/\(([^)]+)\)/)?.[1];
             let destinationCode = selectedDestination ? selectedDestination.code : destinationInput.value.match(/\(([^)]+)\)/)?.[1];
 
             if (!originCode || !destinationCode) { alert('Please select valid origin and destination airports from the list.'); return; }
             if (!departureDate.value) { alert('Please select a departure date'); return; }
             if (tripType === 'roundtrip' && !returnDate.value) { alert('Please select a return date'); return; }
+
+            isSearching = true;
+
+            // Disable all interactive elements
+            const formElements = document.querySelectorAll('input, button, select');
+            formElements.forEach(el => el.disabled = true);
 
             searchBtn.disabled = true;
             searchBtn.innerHTML = '<span class="spinner"></span> Searching...';
@@ -469,21 +522,42 @@
                         cabinClass: 'ECONOMY',
                         flexibleDates: flexibleDatesCb.checked,
                         nearbyAirports: nearbyAirportsCb.checked,
-                        sortBy: sortBySelect.value
+                        sortBy: 'value'
                     })
                 });
                 const data = await response.json();
-                if (data.success) { 
-                    currentResults = data.flights; 
+                if (data.success) {
+                    currentResults = data.flights;
+                    currentProviders = data.providers;
+                    currentSearchParams = data.searchParams;
                     renderResults(data);
                 }
                 else { throw new Error(data.error || 'Search failed'); }
             } catch (error) {
                 console.error('Search error:', error);
-                resultsSection.innerHTML = `<div class="no-results"><div class="no-results-icon">❌</div><h3>Search Failed</h3><p>${error.message}</p></div>`;
+                let message = error.message || 'An unexpected error occurred';
+                let suggestion = 'Please try again.';
+
+                if (error.message.includes('rate limit') || error.message.includes('busy')) {
+                    suggestion = 'Try again in a few minutes or use the flexible dates option.';
+                } else if (error.message.includes('No flights')) {
+                    suggestion = 'Try different dates, nearby airports, or flexible dates.';
+                }
+
+                resultsSection.innerHTML = `
+                    <div class="no-results">
+                        <div class="no-results-icon">❌</div>
+                        <h3>Search Failed</h3>
+                        <p><strong>${message}</strong></p>
+                        <p style="color: var(--text-muted); margin-top: 12px;">${suggestion}</p>
+                    </div>
+                `;
             } finally {
+                // Re-enable all elements
+                formElements.forEach(el => el.disabled = false);
                 searchBtn.disabled = false;
                 searchBtn.innerHTML = '<span class="btn-text">Search Flights</span>';
+                isSearching = false;
             }
         }
 
